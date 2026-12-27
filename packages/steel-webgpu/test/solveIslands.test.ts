@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
+import { broadWGSL } from '../src/wgsl/broad.js';
+import { rodTreeSolveHooksWGSL } from '../src/wgsl/cable.js';
 import { prepareSplitStages } from '../src/wgsl/prepare.js';
 import { solveSplitStages } from '../src/wgsl/solve.js';
 
@@ -44,5 +46,30 @@ describe('solveIslands shaders', () => {
     expect(code).toContain('island_join(pin, i32(NB + NA + a));');
     expect(code).toContain('island_join(pin, island_node(i32(statU[RU_ANCHOR + a * 2u]) - 1));');
     expect(code).toContain('island_join(pin, island_node(i32(statU[RU_CLOS + c * 4u + 3u]) - 1));');
+  });
+
+  it('assigns a free spatial tree to its owning bin before loading or clearing impulses', () => {
+    const c = { ...base, HAS_FREE_BODIES: 0, BINS: 8, HAS_CABLES: 1, ROD_NA: 2, ROD_ALL_SPATIAL: 1, ROD_BINS: 1 };
+    const schedule = stage(prepareSplitStages(c), 'prepareSched').code;
+    expect(schedule).not.toContain('island_join(pin, i32(NB + NA + a))');
+    expect(schedule).toContain('let first = NB;');
+    expect(stage(prepareSplitStages({ ...c, HAS_FREE_BODIES: 1 }), 'prepareSched').code).toContain('let first = 0u;');
+    const solve = stage(solveSplitStages(c, { cablesWGSL: rodTreeSolveHooksWGSL(c) }), 'solveMain').code;
+    expect(solve).toMatch(/if \(!own_node\(i32\(NB \+ NA \+ a\)\)\) \{ continue; \}\s+let j_start/);
+    expect(solve).not.toContain('workgroupUniformLoad(&wbusy) == 2u');
+    expect(solve).toContain('solve_cables(WG - 1u - tid, it);');
+  });
+});
+
+describe('broad phase', () => {
+  it('rejects separated pairs early only when bounds are final', () => {
+    for (const sweep of [0, 1]) {
+      const code = broadWGSL({ ...base, SWEEP_VEL: sweep });
+      const test = code.indexOf('if (any(lo_i > hi_j)');
+      expect(test).toBeGreaterThan(code.indexOf('var lo_j = poses'));
+      expect(test).toBeLessThan(code.indexOf('let slot = atomicAdd'));
+      if (sweep) expect(test).toBeGreaterThan(code.indexOf('hi_j = hi_j + max'));
+      else expect(test).toBeLessThan(code.indexOf('let bi = i32(statF'));
+    }
   });
 });

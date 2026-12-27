@@ -67,6 +67,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // ---------------------------------------------------------------------------
 // All-pairs broadphase (small shape counts).
 export function broadWGSL(C) {
+  // Reject disjoint boxes before indirect body and filter loads. Swept bounds
+  // must first include translation, which depends on both body kinds.
+  const bounds = `var lo_i = poses[P_AABB + i * 2u].xyz; var hi_i = poses[P_AABB + i * 2u + 1u].xyz;
+  var lo_j = poses[P_AABB + j * 2u].xyz; var hi_j = poses[P_AABB + j * 2u + 1u].xyz;`;
+  const overlap = 'if (any(lo_i > hi_j) || any(lo_j > hi_i)) { return; }';
   const uses = C.SWEEP_VEL ? ['statF', 'statU', 'poses', 'vel', 'counters', 'pairs'] : ['statF', 'statU', 'poses', 'counters', 'pairs'];
   return (
     HEADER(C, uses) +
@@ -76,6 +81,7 @@ export function broadWGSL(C) {
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x; let j = gid.y;
   if (i >= NS || j >= NS || i >= j) { return; }
+  ${C.SWEEP_VEL ? '' : bounds + '\n  ' + overlap}
   let bi = i32(statF[SF_SHAPE + i * 7u].x);
   let bj = i32(statF[SF_SHAPE + j * 7u].x);
   if (bi == bj) { return; }
@@ -87,8 +93,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (fi && fj) { return; }
   let k = i * NS + j;
   if ((statU[SU_FILTER + (k >> 5u)] & (1u << (k & 31u))) != 0u) { return; }
-  var lo_i = poses[P_AABB + i * 2u].xyz; var hi_i = poses[P_AABB + i * 2u + 1u].xyz;
-  var lo_j = poses[P_AABB + j * 2u].xyz; var hi_j = poses[P_AABB + j * 2u + 1u].xyz;
+  ${C.SWEEP_VEL ? bounds : ''}
   ${
     C.SWEEP_VEL
       ? `// Sweep AABBs over the active collision interval (dt * N_col).
@@ -105,7 +110,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }`
       : ''
   }
-  if (any(lo_i > hi_j) || any(lo_j > hi_i)) { return; }
+  ${C.SWEEP_VEL ? overlap : ''}
   let slot = atomicAdd(&counters[0], 1u);
   if (slot < MAXP) { pairs[slot] = vec2u(i, j); }
 }

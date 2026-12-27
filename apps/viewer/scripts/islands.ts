@@ -100,6 +100,27 @@ async function compareInPage({ frames, engine }: { frames: number; engine: strin
         },
         { velocity_iterations: 2, prepare_interval: 2 },
       ),
+    // The first tree drops onto the slider. The second tree stays clear.
+    'free trees': () =>
+      build((b, box) => {
+        const slide = box(at(0, 0, 0.1), { hx: 0.5, gap: 0.003 });
+        b.addJointPrismatic(-1, slide, { axis: [1, 0, 0], parentXform: at(0, 0, 0.1) });
+        for (const y of [0, 3]) {
+          const pair = [-0.1, 0.1].map((x) => {
+            const id = b.addBody({ xform: at(x, y, 0.45), mass: 0.05 });
+            b.addShapeSphere(id, { radius: 0.05, gap: 0.003 });
+            return id;
+          });
+          b.addJointCable(pair[0], pair[1], {
+            parentXform: at(0.1, 0, 0),
+            childXform: at(-0.1, 0, 0),
+            stretchStiffness: 2000,
+            stretchDamping: 1,
+            bendStiffness: 0.01,
+            twistStiffness: 0.1,
+          });
+        }
+      }),
     // A cable hanging from body 0, a box sliding on the floor.
     'cable from box': () =>
       build((b, box, rodAnchors) => {
@@ -129,7 +150,7 @@ async function compareInPage({ frames, engine }: { frames: number; engine: strin
         result.maxDiff = Math.max(result.maxDiff, Math.abs(p[i] - q[i]));
       }
       const meta = new Uint32Array(await on.read('sched', on.C.BINS * 8, S_BMETA * 4));
-      const nodes = new Uint32Array(await on.read('sched', (on.NB + on.C.NA) * 4, S_BNODE * 4));
+      const nodes = new Uint32Array(await on.read('sched', (on.NB + on.C.NA + (on.C.ROD_NA ?? 0)) * 4, S_BNODE * 4));
       result.samples.push({ nodes: [...nodes], busy: [...meta].filter((v, i) => i % 2 === 1 && v > 0).length });
     }
     const stats = [await off.stats(), await on.stats()];
@@ -139,6 +160,34 @@ async function compareInPage({ frames, engine }: { frames: number; engine: strin
     on.destroy();
     out[name] = result;
   }
+  // With extra independent sliders the same two mimic rows run through
+  // sparse owner selection. Both belong to the last articulation.
+  const mimics = (extra: number) =>
+    build((b, box) => {
+      for (let i = 0; i < extra; i++) {
+        const pos = at(i, 4, 2);
+        b.addJointPrismatic(-1, box(pos), { axis: [1, 0, 0], parentXform: pos });
+      }
+      const a = box(at(0, 0, 2));
+      const j = b.addJointPrismatic(-1, a, { axis: [1, 0, 0], parentXform: at(0, 0, 2), targetKe: 200, targetPos: 0.15 });
+      for (const sign of [-1, 1]) {
+        const k = b.addJointPrismatic(a, box(at(0, sign, 2)), { axis: [1, 0, 0], parentXform: at(0, sign, 0) });
+        b.setJointMimic(k, j, [0, sign]);
+      }
+    });
+  const full = await Sim.create(device, mimics(0));
+  const sparse = await Sim.create(device, mimics(10), { solveIslands: true });
+  for (let i = 0; i < frames; i++) {
+    full.step(1);
+    sparse.step(1);
+  }
+  const baseline: Float32Array = await full.poses();
+  const tail = (await sparse.poses()).slice(-baseline.length);
+  if ((await sparse.stats()).maxDense !== 2 || Math.abs(baseline[0]) < 0.01 || !baseline.every((v, i) => Number.isFinite(v) && v === tail[i])) {
+    throw new Error('Two mimic rows sharing a sparse owner diverged from the full articulation sweep');
+  }
+  full.destroy();
+  sparse.destroy();
   device.destroy();
   return out;
 }
@@ -191,6 +240,17 @@ try {
   check(
     results['cable from arm'].samples.every((s) => s.nodes[3] === 0), // the arm's articulation follows the three bodies
     'cable from arm: the arm shares the cable bin',
+  );
+  const trees = results['free trees'].samples;
+  // Five bodies, the slider articulation, then two cable nodes.
+  check(!together(trees[0], 5, 6), 'free trees: slider starts in its own bin');
+  check(
+    trees.some((s) => together(s, 5, 6)),
+    'free trees: contact merges the tree with the slider',
+  );
+  check(
+    trees.every((s) => !together(s, 6, 7)),
+    'free trees: the untouched cable remains independent',
   );
   check(problems.length === 0, `no console errors or warnings ${problems.join(' | ')}`);
 } finally {
