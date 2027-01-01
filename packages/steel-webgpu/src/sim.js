@@ -1049,6 +1049,10 @@ export class Sim {
     };
     if (bins > 1) {
       this.C.BINS = bins;
+      // Only this cable kernel propagates one complete tree per lane. Anchors, clamps and
+      // chunk scans still require the shared workgroup and its reaction/scan barriers.
+      this.C.ROD_BINS = rodAllSpatial && !rodChunkOn && !rodTree.closures.length &&
+        rodTree.artJointStart.every((_, a) => rodTree.rodStatU[rodTree.layout.RU_ANCHOR + a * 2] === 0) ? 1 : 0;
       // The level-parallel articulation path (solve.js, artPar) updates every articulation in one workgroup.
       this.C.BIN_PIN_ARTS = NA > 0 && NA <= 4 && NL >= 8 && this.C.MAXLP >= 8 && this.C.MAXPATH <= 8 ? 1 : 0;
     }
