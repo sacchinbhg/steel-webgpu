@@ -197,6 +197,11 @@ function solveCoreWGSL(C, hooks = {}, splitPost = false) {
     (C.MAXPATH ?? 16) <= 8 &&
     nlp <= 128 &&
     usedBeforeArtPar + artParBytes <= 32000;
+  // Free spatial trees and serial-per-articulation propagation read disjoint
+  // impulses after the contact barrier. Start them at opposite ends of the
+  // workgroup and join at the existing barrier after art_propagate.
+  const overlapTrees = bins && C.ROD_BINS && hasArt && !artPar;
+  const cablePass = overlapTrees ? 'solve_cables(WG - 1u - tid, it);' : 'solve_cables(tid, it); workgroupBarrier();';
   const defaultDirectClosureWGSL =
     (C.NCLOS_BLOCKS ?? 0) > 0
       ? /* wgsl */ `
@@ -1995,9 +2000,24 @@ ${convOn ? '      record_dv_scalar(dqt);\n' : ''}    }
 // Dense rows for every articulation (one subgroup each), then twists of the articulations they moved.
 // Eight 32-lane subgroups take the articulations in rounds.
 fn dense_phase(tid: u32, mode: u32, it: u32, ph: u32) {
-  if (workgroupUniformLoad(&wnd) == 0u) { return; }
-  for (var base = 0u; base < NA; base += WG / 32u) {
-    let a = base + tid / 32u;
+  let nd = workgroupUniformLoad(&wnd);
+  if (nd == 0u) { return; }
+  // If all rows fit in one round, the first row for each articulation
+  // names its subgroup. art_dense still applies its rows in original order.
+  let sparse = NA > WG / 32u && nd <= WG / 32u;
+  let count = select(NA, nd, sparse);
+  for (var base = 0u; base < count; base += WG / 32u) {
+    let index = base + tid / 32u;
+    var a = index;
+    if (sparse) {
+      a = NA;
+      if (index < nd) {
+        a = u32(art[A_DENSE + index * DPS]);
+        for (var j = 0u; j < index; j++) {
+          if (u32(art[A_DENSE + j * DPS]) == a) { a = NA; break; }
+        }
+      }
+    }
     var touched = false;
     if (a < NA) { touched = art_dense(a, mode, tid % 32u, it, ph); }
     workgroupBarrier();
@@ -2529,7 +2549,7 @@ ${convOn ? '              record_dv(tb[0] - start_b[0]); record_dv(tb[1] - start
     : ''
 }    }
   }
-${hasCables ? `  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_INT <= 1u) || (((it + 1u) % ROD_PROP_INT) == 0u) || (it + 1u >= P.iterations);\n${hasNest ? '    if (mode == 1u && prop_cab && (it + 1u < P.iterations)) { momentum_post_cables(tid, ncol, it); }\n' : ''}    if (${bins ? 'workgroupUniformLoad(&wbusy) == 2u && ' : ''}prop_cab) { solve_cables(tid, it); workgroupBarrier(); ${C.ROD_REACTION ? 'storageBarrier(); if (tid == 0u) { rod_s_react(); } workgroupBarrier(); storageBarrier();' : ''} }\n  }\n` : ''}${
+${hasCables ? `  if (ph != 2u) {\n    let prop_cab = (mode == 0u) || (ROD_PROP_INT <= 1u) || (((it + 1u) % ROD_PROP_INT) == 0u) || (it + 1u >= P.iterations);\n${hasNest ? '    if (mode == 1u && prop_cab && (it + 1u < P.iterations)) { momentum_post_cables(tid, ncol, it); }\n' : ''}    if (${bins && !C.ROD_BINS ? 'workgroupUniformLoad(&wbusy) == 2u && ' : ''}prop_cab) { ${cablePass} ${C.ROD_REACTION ? 'storageBarrier(); if (tid == 0u) { rod_s_react(); } workgroupBarrier(); storageBarrier();' : ''} }\n  }\n` : ''}${
       hasArt
         ? artPar
           ? `  if (workgroupUniformLoad(&wLpOk) != 0u) { art_contact_impulses_wg(tid); if (${when('own_art(tid)')}tid < NA && ph != 1u) { art_propagate(tid, true, false); } } else if (${when('own_art(tid)')}tid < NA) { art_contact_impulses(tid); if (ph != 1u) { art_propagate(tid, true, false); } }\n  workgroupBarrier();\n`

@@ -4487,7 +4487,7 @@ ${useChunk ? '  solve_cables_chunks(tid, it, tw_state);\n' : ''}${
         allChunked
           ? ''
           : `  for (var a = tid; a < ROD_NA; a += WG) {
-${useChunk ? '    if (statU[RU_CHUNK_ART + a * 2u + 1u] >= 2u) { continue; }\n' : ''}    let j_start = statU[RU_ART + a * 4u];
+${C.ROD_BINS ? '    if (!own_node(i32(NB + NA + a))) { continue; }\n' : ''}${useChunk ? '    if (statU[RU_CHUNK_ART + a * 2u + 1u] >= 2u) { continue; }\n' : ''}    let j_start = statU[RU_ART + a * 4u];
     let j_end = statU[RU_ART + a * 4u + 1u];
     if (j_end <= j_start) { continue; }
     var touched = false;

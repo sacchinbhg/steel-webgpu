@@ -2111,7 +2111,8 @@ fn build_patch_cooperative(tid: u32, sp: u32) {
 // Contact islands for the solve (Sim option solveIslands): nodes (free bodies, articulations, cables) joined by the
 // scheduled units, packed into BINS bins of similar cost. solveMain runs one workgroup per bin, so S_PORD is laid out by
 // bin, then color, with a color table per bin. Static links and kinematic bodies never move in the solve and join nothing.
-// `pinned` nodes share bin 0: cables, solved by one workgroup, with their anchors, and the articulations of the level-parallel path.
+// Anchored or cooperative cables share bin 0 with their anchors, as do the articulations of the level-parallel path.
+// Free spatial trees use the same contact graph as articulations. Their bin can change on every new contact schedule.
 function buildBinsWGSL(C) {
   const closures = (C.DIRECT_CLOSURE ?? 0) === 1 && (C.NCLOS ?? 0) > 0;
   return /* wgsl */ `
@@ -2152,7 +2153,7 @@ fn build_bins(tid: u32, nu: u32, total: u32) {
     for (var us = 0u; us < nu; us++) { island_join(i32(wkey[us] & 0xffffu) - 1, i32(wkey[us] >> 16u) - 1); }
     var pin = -1;
 ${
-  C.HAS_CABLES
+  C.HAS_CABLES && !C.ROD_BINS
     ? `    pin = i32(NB + NA);
     // The bodies cables hang from or are clamped to: the cable solve reads their twist and pushes back on them.
     for (var a = 0u; a < ROD_NA; a++) {
@@ -2186,12 +2187,16 @@ ${
     var load: array<u32, BINS>;
     var used: array<u32, BINS>;
     var most = 0u;
-    used[0] = ${C.HAS_CABLES ? '2u' : '1u'};
-    for (var n = 0u; n < NN; n++) {
+    var pinned = NN;
+    if (pin >= 0) { pinned = island_root(u32(pin)); }
+    // Only free rigid bodies use [0, NB). Empty slots already default to bin zero.
+    let first = ${C.HAS_FREE_BODIES === 0 ? 'NB' : '0u'};
+    used[0] = ${C.HAS_CABLES && !C.ROD_BINS ? '2u' : '1u'};
+    for (var n = first; n < NN; n++) {
       if (wscan[n] != n) { continue; }
       var cost = (wmask[n] >> 16u) * 16u + (wmask[n] & 0xffffu);
       if (n >= NB) { cost += 8u; }  // an articulation without contacts still has joint rows
-      if (pin >= 0 && n == island_root(u32(pin))) { load[0] = cost; wmask[n] = 0u; continue; }
+      if (n == pinned) { load[0] = cost; wmask[n] = 0u; continue; }
       wmask[n] = (cost << 4u) | 15u;
       most = max(most, cost);
     }
@@ -2199,7 +2204,7 @@ ${
     let whole = atomicLoad(&sched[S_CSTART + NCOL]) < atomicLoad(&sched[S_CSTART + NCOL + 1u]);
     // The costly half first, each to the least loaded bin.
     for (var pass_ = 0u; pass_ < 2u; pass_++) {
-      for (var n = 0u; n < NN; n++) {
+      for (var n = first; n < NN; n++) {
         if (wscan[n] != n || (wmask[n] & 15u) != 15u) { continue; }
         let cost = wmask[n] >> 4u;
         if (pass_ == 0u && cost * 2u < most) { continue; }
